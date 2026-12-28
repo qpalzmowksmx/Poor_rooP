@@ -16,7 +16,6 @@ OFF(`0`)와 ON(`1`)은 같은 패치 적용 바이너리의 두 설정이다. �
 
 | 항목 | 확인 결과 |
 |---|---|
-
 | 실행 파일 | `strata-0.1.96-g4-dsa-det` · SHA-256 `1abd6379c71deb881660aadeec77b1e0cffc0f21a185c1a32f187455fa25ae53` |
 | 빌드 | Release, CUDA 13.0, `sm_75`, 코어 아카이브 객체 11개와 해당 빌드의 `.o` 해시 일치 |
 | 상류 단위 검사 | `ALL UNIT TESTS: PASS` · GPU 2개가 필요한 Peer Direct Signal 검사는 건너뜀 |
