@@ -1,0 +1,88 @@
+diff --git a/engine/src/nemochonk/nc_http_server.hpp b/engine/src/nemochonk/nc_http_server.hpp
+--- a/engine/src/nemochonk/nc_http_server.hpp
++++ b/engine/src/nemochonk/nc_http_server.hpp
+@@ -907,6 +907,14 @@
+         }
+         int room = opts.max_ctx - (int)prompt_ids.size();
+         if (max_tokens > room) max_tokens = room;
++        const auto* cap = jreq.get("final_answer_tokens");
++        const int answer_limit = cap ? cap->as_int(-1) : 0;
++        if (!cap || answer_limit < 1 || answer_limit > max_tokens - 2 ||
++            pl.mtp_loaded || opts.lookup_min_match || reasoning_effort != "high") {
++            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid High benchmark settings\"}}", cors_hdrs);
++            nc_close_sock(cli);
++            continue;
++        }
+ 
+         ++req_counter;
+         const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
+@@ -1008,6 +1016,7 @@
+             }
+         }
+ 
++        const auto prefill_stats = eng.stats();
+         eng.reset_stats();
+         auto t_tg0 = std::chrono::steady_clock::now();
+         bool in_think = false;
+@@ -1025,6 +1034,8 @@
+         std::string stop_pending;
+         std::string reasoning_acc, content_acc;
+         int gen_cnt = 0;
++        int reasoning_n = 0, answer_n = 0;
++        bool forced_think_end = false;
+         const char* finish_reason = "length";
+         bool hit_stop_seq = false;
+ 
+@@ -1174,6 +1185,8 @@
+                 in_tool_args = true;
+                 return gen_cnt < max_tokens;
+             }
++            if (in_think) ++reasoning_n;
++            else ++answer_n;
+             utf8_pending += tok.decode_token(tid, false);
+             std::string ready = flush_complete_utf8(utf8_pending);
+             if (!ready.empty()) {
+@@ -1185,10 +1198,15 @@
+                     if (!feed_visible_piece(ready)) return false;
+                 }
+             }
+-            return gen_cnt < max_tokens;
++            return gen_cnt < max_tokens && answer_n < answer_limit;
+         };
+ 
+         while (client_alive && gen_cnt < max_tokens) {
++            if (in_think && gen_cnt >= max_tokens - answer_limit - 1 && next_id != TekkenTokenizer::ID_THINK_END) {
++                next_id = TekkenTokenizer::ID_THINK_END;
++                utf8_pending.clear();
++                forced_think_end = true;
++            }
+             if (!consume_token(next_id)) break;
+             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+                 std::vector<int> step_toks;
+@@ -1245,6 +1263,11 @@
+             ? (100.0 * (double)st.mtp_accepted / (double)st.mtp_drafted) : 0.0;
+ 
+         std::ostringstream tail;
++        tail << "\"answer_budget\":{\"effort\":\"high\""
++             << ",\"answer_limit\":" << answer_limit
++             << ",\"reasoning_tokens\":" << reasoning_n
++             << ",\"answer_tokens\":" << answer_n
++             << ",\"forced_think_end\":" << (forced_think_end ? "true" : "false") << "},";
+         tail << "\"usage\":{\"prompt_tokens\":" << pp_total_n
+              << ",\"completion_tokens\":" << gen_cnt
+              << ",\"total_tokens\":" << (pp_total_n + gen_cnt)
+@@ -1299,6 +1322,14 @@
+             "[nc-http] #%llu %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% mtp=%.1f%% finish=%s\n",
+             (unsigned long long)req_counter, stream ? "SSE" : "JSON",
+             pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
++        std::fprintf(stderr, "[lab-counts] #%llu pp=%llu,%llu,%llu tg=%llu,%llu,%llu\n",
++            (unsigned long long)req_counter,
++            (unsigned long long)prefill_stats.total_expert_lookups,
++            (unsigned long long)prefill_stats.vram_expert_hits,
++            (unsigned long long)prefill_stats.cpu_expert_misses,
++            (unsigned long long)st.total_expert_lookups,
++            (unsigned long long)st.vram_expert_hits,
++            (unsigned long long)st.cpu_expert_misses);
+         std::fflush(stderr);
+         nc_close_sock(cli);
+     }

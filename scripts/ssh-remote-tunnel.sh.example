@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Client. Set at least one verified SSH destination or alias. No default network target.
+set -euo pipefail
+umask 077
+
+LAN_HOST=${LAN_HOST:-}
+TAIL_HOST=${TAIL_HOST:-}
+REMOTE_START=${REMOTE_START:-'~/Documents/mis-un-start-mode.sh'}
+REMOTE_STOP=${REMOTE_STOP:-'~/Documents/mis-un-stop.sh'}
+LOCAL_PORT=${LOCAL_PORT:-8083}
+REMOTE_PORT=${REMOTE_PORT:-8083}
+force_ts=${USE_TAILSCALE:-0}
+mode=
+die() { echo "$*" >&2; exit 1; }
+usage() { die "Usage: $0 [64k-bf16|64k-q8|128k-q8|256k-q8|stop|disconnect] [--tailscale]"; }
+for arg in "$@"; do
+    case $arg in
+        --tailscale) force_ts=1 ;;
+        64k-bf16|64k-q8|128k-q8|256k-q8|stop|disconnect)
+            [[ -z $mode ]] || usage
+            mode=$arg ;;
+        *) usage ;;
+    esac
+done
+mode=${mode:-64k-q8}
+[[ $force_ts == 0 || $force_ts == 1 ]] || usage
+for port in "$LOCAL_PORT" "$REMOTE_PORT"; do
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || die "Invalid port."
+done
+
+dir="$HOME/.cache/mis-un"
+sock="$dir/$LOCAL_PORT.sock"
+mkdir -p "$dir"
+[[ -d $dir && -O $dir && ! -L $dir ]] || die "Unsafe socket directory: $dir"
+chmod 700 "$dir"
+opts=(-T -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5
+      -o ForwardAgent=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3)
+close_tunnel() {
+    [[ -e $sock || -L $sock ]] || return 0
+    [[ -S $sock && -O $sock && ! -L $sock ]] || die "Unexpected socket path: $sock"
+    ssh "${opts[@]}" -S "$sock" -O exit localhost ||
+        die "Cannot close tunnel. Inspect $sock before retrying."
+    echo "Closed local tunnel on 127.0.0.1:$LOCAL_PORT."
+}
+if [[ $mode == disconnect ]]; then
+    close_tunnel
+    exit 0
+fi
+
+# OpenSSH passes the command to the remote shell. Accept only simple paths and preset names.
+path_re='^(~/|/)[a-zA-Z0-9_./-]+$'
+[[ $REMOTE_START =~ $path_re && $REMOTE_STOP =~ $path_re ]] ||
+    die "Remote paths must start with ~/ or / and use letters, digits, dots, slashes, _ or -."
+for target in "$LAN_HOST" "$TAIL_HOST"; do
+    [[ -z $target || $target =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$ ]] ||
+        die "Use an SSH alias or [user@]hostname."
+done
+run_ssh() { ssh "${opts[@]}" -S none -o ClearAllForwardings=yes "$@"; }
+if [[ $force_ts == 0 && -n $LAN_HOST ]] && run_ssh "$LAN_HOST" true >/dev/null; then
+    host=$LAN_HOST
+elif [[ -n $TAIL_HOST ]] && run_ssh "$TAIL_HOST" true >/dev/null; then
+    host=$TAIL_HOST
+else
+    die "No verified SSH connection. Check LAN_HOST, TAIL_HOST, host keys and SSH authentication."
+fi
+
+echo "Using $host"
+if [[ $mode == stop ]]; then
+    run_ssh "$host" "$REMOTE_STOP"
+    close_tunnel
+    exit 0
+fi
+
+command -v curl >/dev/null || die "curl is required."
+run_ssh "$host" "PORT=$REMOTE_PORT $REMOTE_START $mode low"
+close_tunnel
+ssh "${opts[@]}" -f -N -M -S "$sock" -o ExitOnForwardFailure=yes \
+    -L "127.0.0.1:$LOCAL_PORT:127.0.0.1:$REMOTE_PORT" "$host" ||
+    die "Tunnel failed. The remote server may still be running."
+base="http://127.0.0.1:$LOCAL_PORT"
+for _ in 1 2 3 4 5; do
+    if code=$(curl -qfs --noproxy '*' --max-time 3 -o /dev/null -w '%{http_code}' "$base/health") &&
+       [[ $code == 200 ]] && ssh "${opts[@]}" -S "$sock" -O check localhost; then
+        echo "Local API ready at $base/v1"
+        exit 0
+    fi
+    sleep 0.5
+done
+close_tunnel
+die "Local tunnel failed its health check. The remote server may still be running."

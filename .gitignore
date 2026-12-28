@@ -1,0 +1,48 @@
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Local model weights & builds
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+build/
+build-*/
+
+# Python & runtime artifacts
+__pycache__/
+*.py[cod]
+*.log
+*.sock
+*.lock
+.env
+.env.*
+
+# Personal launcher copies (keep *.example tracked)
+scripts/*.sh
+!scripts/*.sh.example
+
+# Private working material and traces
+/data/*.xlsx
+/data/*.xlsm
+*.jsonl
+*.ndjson
+*.sqlite*
+*.pem
+*.key
+*.p12
+*.pub
+*.zip
+*.tar.gz
+*.pid
+*.prof
+*.nsys-rep
+*.ncu-rep
+hardware.csv
+run.json
+/Strata*/
+/private/

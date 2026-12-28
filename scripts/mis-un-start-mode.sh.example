@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Ubuntu host. Set both absolute paths here and use the same STRATA_ROOT and ENGINE in the stop script.
+set -euo pipefail
+
+STRATA_ROOT=${STRATA_ROOT:-/path/to/strata-0.1.85}
+MODEL_DIR=${MODEL_DIR:-/path/to/NemoChonk-UD-Q4_K_XL}
+MODEL_ID=${MODEL_ID:-nemochonk-95b}
+PORT=${PORT:-8083}
+ENGINE=${ENGINE:-"$STRATA_ROOT/build/strata-0.1.85-g4"}
+unit=mis-un.service
+mode=${1-64k-q8}
+effort=${2-low}
+base="http://127.0.0.1:$PORT"
+
+die() { echo "$*" >&2; exit 1; }
+usage() { die "Usage: $0 [64k-bf16|64k-q8|128k-q8|256k-q8] [low|high|max|none]"; }
+property() { systemctl --user show "$unit" -p "$1" --value; }
+
+(( $# <= 2 )) || usage
+case $effort in low|high|max|none) ;; *) usage ;; esac
+case $mode in
+    64k-bf16) ctx=65536;  kv=bf16; gen=16384; min_experts=476 ;;
+    64k-q8)   ctx=65536;  kv=q8_0; gen=16384; min_experts=560 ;;
+    128k-q8)  ctx=131072; kv=q8_0; gen=32768; min_experts=448 ;;
+    256k-q8)  ctx=262144; kv=q8_0; gen=49152; min_experts=168 ;;
+    *) usage ;;
+esac
+[[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || die "Invalid PORT."
+[[ $MODEL_ID =~ ^[a-zA-Z0-9._/-]+$ ]] || die "Invalid MODEL_ID."
+[[ $STRATA_ROOT == /* && -d $STRATA_ROOT ]] || die "Set STRATA_ROOT to the engine installation."
+[[ $ENGINE == /* && -f $ENGINE && -x $ENGINE ]] || die "Set ENGINE to the absolute executable path."
+[[ $MODEL_DIR == /* && -d $MODEL_DIR ]] || die "Set MODEL_DIR to the GGUF directory."
+shards=("$MODEL_DIR"/*.gguf)
+for f in "${shards[@]}"; do
+    [[ -f $f && -r $f && -s $f ]] || die "Missing, unreadable or empty GGUF in $MODEL_DIR."
+done
+for cmd in systemctl systemd-run ss taskset curl python3; do
+    command -v "$cmd" >/dev/null || die "Missing command: $cmd"
+done
+
+desc="mis-un-template-v1 $mode $effort $MODEL_ID port=$PORT"
+started=0
+state=$(property ActiveState)
+case $state in
+    active|activating) ;;  # Recheck ownership and readiness below.
+    inactive|failed)
+        listeners=$(ss -H -lnt "sport = :$PORT")
+        [[ -z $listeners ]] || die "Port $PORT is in use."
+        available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+        (( available >= 48 * 1024 * 1024 )) || die "At least 48 GiB available RAM required."
+        echo "Starting $desc ..."
+        systemd-run --user --collect --quiet --unit="$unit" --working-directory="$STRATA_ROOT" \
+            --description="$desc" --setenv=CUDA_VISIBLE_DEVICES=0 \
+            -p Type=exec -p KillMode=control-group -p TimeoutStopSec=30s -p UMask=0077 \
+            -p AllowedCPUs=0-5 -p MemorySwapMax=0 \
+            /usr/bin/taskset -c 0-5 "$ENGINE" --model "$MODEL_DIR" --served-model-name "$MODEL_ID" \
+            --host 127.0.0.1 --port "$PORT" --gpus 1 --ctx "$ctx" --chunk 256 --kv "$kv" \
+            --expert-profile off --vram-experts-gb -1 --vram-reserve-gb 0.375 \
+            --cpu-threads 5 --cuda-graph 0 --reasoning "$effort" --mtp 0 --lookup 0 --temp 0 --gen "$gen"
+        started=1 ;;
+    *) die "Service is transitioning. Retry shortly." ;;
+esac
+
+pid=$(property MainPID)
+invocation=$(property InvocationID)
+matches_unit() {
+    [[ $pid =~ ^[1-9][0-9]*$ && -n $invocation && $(property Transient) == yes &&
+       $(property Description) == "$desc" && $(property MainPID) == "$pid" &&
+       $(property InvocationID) == "$invocation" ]]
+}
+matches_unit || die "Different service, mode or startup in progress. Inspect $unit before retrying."
+# taskset briefly occupies the same PID before exec.
+for _ in 1 2 3 4 5; do
+    [[ /proc/$pid/exe -ef $ENGINE ]] && break
+    sleep 0.2
+done
+[[ /proc/$pid/exe -ef $ENGINE ]] || die "Cannot verify $unit executable. Check journalctl --user -u $unit."
+
+deadline=$((SECONDS + 600))
+while [[ /proc/$pid/exe -ef $ENGINE ]] && (( SECONDS < deadline )); do
+    if health=$(curl -qfs --noproxy '*' --max-time 3 "$base/health"); then
+        if slots=$(python3 -c '
+import json, sys
+h = json.load(sys.stdin)
+n = h.get("vram_experts")
+if not (h.get("status") == "ok" and h.get("model") == sys.argv[1]
+        and h.get("gpus") == 1 and type(n) is int and n >= int(sys.argv[3])
+        and h.get("max_ctx") == int(sys.argv[2]) and h.get("mtp") is False):
+    sys.exit(1)
+print(n)
+' "$MODEL_ID" "$ctx" "$min_experts" <<< "$health"); then
+            matches_unit && [[ /proc/$pid/exe -ef $ENGINE ]] || die "Service changed during startup."
+            echo "$desc ready at $base/v1 (slots=$slots, PID=$pid)"
+            exit 0
+        fi
+        echo "Health response does not match requested configuration." >&2
+        break
+    fi
+    sleep 2
+done
+
+# A failed reconnect must never stop an existing service.
+if (( started )) && matches_unit && [[ /proc/$pid/exe -ef $ENGINE ]]; then
+    systemctl --user stop "$unit"
+fi
+die "Readiness check failed. Inspect journalctl --user -u $unit -n 30 --no-pager."

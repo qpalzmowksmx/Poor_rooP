@@ -1,0 +1,82 @@
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -227,7 +227,7 @@
+     __nv_bfloat16* k_conv = nullptr;
+     __nv_bfloat16* v_conv = nullptr;
+     float* ssm = nullptr;
+-    // Optional on-device history for zero-replay MTP verify rollback [4, ...]
++    // Optional on-device rollback history [hist_slots, ...].
+     __nv_bfloat16* q_conv_hist = nullptr;
+     __nv_bfloat16* k_conv_hist = nullptr;
+     __nv_bfloat16* v_conv_hist = nullptr;
+@@ -662,5 +662,6 @@
+     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
+     bool taps_dumped = false;
+     bool record_gdp_hist = false;
++    int hist_slots = 6;
+     bool seg_graphs_on = false;     // --cuda-graph / STRATA_NC_CUDA_GRAPH
+     bool capturing = false;         // a segment is being captured on the current GPU's stream
+@@ -2245,5 +2246,5 @@
+         }
+ 
+-        const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
++        const bool rec = record_gdp_hist && T <= hist_slots && st.ssm_hist != nullptr;
+         nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
+                                p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
+@@ -3263,5 +3264,8 @@
+ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+     unload();
+     opts_ = opts;
++    // Verify records [last_token, drafts...]. Lookup can independently propose five.
++    impl_->hist_slots = opts.load_mtp && opts.lookup_min_match == 0
++        ? std::clamp(opts.mtp_depth, 1, 5) + 1 : 6;
+     {
+         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
+@@ -3700,8 +3704,9 @@
+                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                 if ((opts.load_mtp && cfg_.has_mtp) || opts.lookup_min_match > 0) {
+-                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_q_dim() * 3, err))) return false;
+-                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_k_dim() * 3, err))) return false;
+-                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_v_dim() * 3, err))) return false;
+-                    if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)6 * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
++                    const size_t slots = impl_->hist_slots;
++                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>(slots * cfg_.gdp_q_dim() * 3, err))) return false;
++                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>(slots * cfg_.gdp_k_dim() * 3, err))) return false;
++                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>(slots * cfg_.gdp_v_dim() * 3, err))) return false;
++                    if (!(gs.ssm_hist    = g.dev_alloc<float>(slots * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                 }
+             } else {
+@@ -3763,8 +3768,9 @@
+                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                 if (opts.load_mtp || opts.lookup_min_match > 0) {
+-                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_q_dim() * 3, err))) return false;
+-                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_k_dim() * 3, err))) return false;
+-                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_v_dim() * 3, err))) return false;
+-                    if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)6 * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
++                    const size_t slots = impl_->hist_slots;
++                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>(slots * cfg_.gdp_q_dim() * 3, err))) return false;
++                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>(slots * cfg_.gdp_k_dim() * 3, err))) return false;
++                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>(slots * cfg_.gdp_v_dim() * 3, err))) return false;
++                    if (!(gs.ssm_hist    = g.dev_alloc<float>(slots * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                 }
+             } else {
+@@ -4601,4 +4607,8 @@
+     if (T <= 0) return true;
++    if (impl_->record_gdp_hist && T > impl_->hist_slots) {
++        err = "verify length exceeds GDP history capacity";
++        return false;
++    }
+     if (!token_ids && !emb_bf16) {
+         err = "forward_input_impl: both token_ids and emb_bf16 are null";
+         return false;
+@@ -4868,5 +4878,9 @@
+         }
+     }
++    if (req_depth > impl_->hist_slots - 1) {
++        err = "requested MTP depth exceeds GDP history capacity";
++        return false;
++    }
+     if ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
+         int nxt = 0;
+         if (sp) {

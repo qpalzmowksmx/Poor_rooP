@@ -1,0 +1,6 @@
+* text=auto
+*.diff text eol=lf
+*.py text eol=lf
+*.sh.example text eol=lf
+*.csv text eol=lf
+*.pdf binary

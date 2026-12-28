@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Ubuntu host. Use the same STRATA_ROOT and ENGINE as the start script.
+set -euo pipefail
+
+STRATA_ROOT=${STRATA_ROOT:-/path/to/strata-0.1.85}
+ENGINE=${ENGINE:-"$STRATA_ROOT/build/strata-0.1.85-g4"}
+unit=mis-un.service
+property() { systemctl --user show "$unit" -p "$1" --value; }
+die() { echo "$*" >&2; exit 1; }
+
+(( $# == 0 )) || die "Usage: $0"
+state=$(property ActiveState)
+case $state in
+    inactive|failed) echo "Strata service is already stopped."; exit 0 ;;
+    active|activating) ;;
+    *) die "Service is transitioning. Retry shortly." ;;
+esac
+
+pid=$(property MainPID)
+invocation=$(property InvocationID)
+[[ $ENGINE == /* && -f $ENGINE && $pid =~ ^[1-9][0-9]*$ && -n $invocation &&
+   $(property Transient) == yes && $(property Description) == 'mis-un-template-v1 '* &&
+   /proc/$pid/exe -ef $ENGINE && $(property MainPID) == "$pid" &&
+   $(property InvocationID) == "$invocation" ]] ||
+    die "Refusing to stop $unit. Cannot verify the launcher and running executable."
+
+echo "Stopping Strata (PID $pid), including any active requests."
+systemctl --user stop "$unit"
+[[ $(property ActiveState) == inactive && $(property MainPID) == 0 ]] ||
+    die "Could not verify stopped state. Inspect systemctl --user status $unit."
+echo "Strata server stopped."

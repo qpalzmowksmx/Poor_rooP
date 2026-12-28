@@ -1,0 +1,173 @@
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -2829,6 +2829,94 @@
+     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+ }
+ 
++// CUDA's device assertion entry point, independent of the NDEBUG assert macro.
++extern "C" __device__ void __assertfail(const char*, const char*, unsigned int, const char*, size_t);
++
++static bool dsa_deterministic() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("NCX_DSA_DET");
++        if (!value || std::strcmp(value, "0") == 0) return false;
++        if (std::strcmp(value, "1") == 0) return true;
++        std::fprintf(stderr, "NCX_DSA_DET must be exactly 0 or 1\n");
++        std::abort();
++    }();
++    return enabled;
++}
++
++__device__ __forceinline__ uint2 dsa_warp_sum_scan(uint2 v, int lane) {
++    #pragma unroll
++    for (int d = 1; d < 32; d <<= 1) {
++        uint32_t g = __shfl_up_sync(0xFFFFFFFFu, v.x, d);
++        uint32_t e = __shfl_up_sync(0xFFFFFFFFu, v.y, d);
++        if (lane >= d) { v.x += g; v.y += e; }
++    }
++    return v;
++}
++
++// One 256-thread CTA per row. x counts keys above theta, y counts ties.
++__device__ __forceinline__ void emit_ordered_chunked(const float* row, int N, uint32_t theta,
++                                                     uint32_t R, uint32_t K, int32_t* dst) {
++    __shared__ uint32_t GT[256], EQ[256];
++    __shared__ uint2 sums[8];
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    uint2 carry = make_uint2(0, 0);
++    for (int base = 0; base < N; base += 8192) {
++        // Issue independent loads together before consuming them in ballots.
++        for (int tile = 0; tile < 32; tile += 16) {
++            float scores[16];
++            #pragma unroll
++            for (int u = 0; u < 16; ++u) {
++                const int j = base + (tile + u) * 256 + tid;
++                scores[u] = j < N ? row[j] : 0.f;
++            }
++            __syncwarp();
++            #pragma unroll
++            for (int u = 0; u < 16; ++u) {
++                const int w = warp + (tile + u) * 8;
++                const bool valid = base + 32 * w + lane < N;
++                const uint32_t key = float_to_ordered_u32(scores[u]);
++                const uint32_t gt = __ballot_sync(0xFFFFFFFFu, valid && key > theta);
++                const uint32_t eq = __ballot_sync(0xFFFFFFFFu, valid && key == theta);
++                if (lane == 0) { GT[w] = gt; EQ[w] = eq; }
++            }
++        }
++        __syncthreads();
++
++        const uint32_t gt = GT[tid], eq = EQ[tid];
++        const uint2 count = make_uint2(__popc(gt), __popc(eq));
++        const uint2 scan = dsa_warp_sum_scan(count, lane);
++        if (lane == 31) sums[warp] = scan;
++        __syncthreads();
++        if (warp == 0) {
++            uint2 total = dsa_warp_sum_scan(lane < 8 ? sums[lane] : make_uint2(0, 0), lane);
++            if (lane < 8) sums[lane] = total;
++        }
++        __syncthreads();
++
++        // Exclusive counts for the 32 positions owned by this thread.
++        const uint2 before = warp ? sums[warp - 1] : make_uint2(0, 0);
++        uint32_t g = carry.x + before.x + scan.x - count.x;
++        uint32_t e = carry.y + before.y + scan.y - count.y;
++        carry.x += sums[7].x;
++        carry.y += sums[7].y;
++        if (!R || R > K || carry.x > K - R ||
++            (base + 8192 >= N && (carry.x + R != K || R > carry.y))) {
++            if (!tid) __assertfail("DSA: G + R == K && 1 <= R && R <= E",
++                                   __FILE__, __LINE__, __func__, sizeof(char));
++            return;
++        }
++        for (uint32_t bits = gt | eq; bits; bits &= bits - 1) {
++            const int b = __ffs(bits) - 1;
++            const bool above = (gt >> b) & 1u;
++            if (above || e < R) dst[g + min(e, R)] = base + 32 * tid + b;
++            g += above;
++            e += !above;
++        }
++        __syncthreads();
++    }
++}
++
++template<bool DET>
+ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_stride,
+                                  int32_t* __restrict__ topk_out,
+                                  int pos_start, int topk) {
+@@ -2878,6 +2966,10 @@
+     }
+ 
+     const uint32_t thresh = s_prefix;
++    if constexpr (DET) {
++        emit_ordered_chunked(s_row, kv_len, thresh, s_rem, topk, dst);
++        return;
++    }
+     for (int j = tid; j < kv_len; j += blockDim.x) {
+         if (float_to_ordered_u32(s_row[j]) > thresh) {
+             uint32_t pos = atomicAdd(&s_write_cnt, 1u);
+@@ -2974,7 +3066,8 @@
+     }
+ }
+ 
+-__global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
++template<bool DET>
++__global__ void k_dsa_finish11(const float* __restrict__ scores, int kv_len, int topk,
+                                uint32_t* __restrict__ g_meta, int32_t* __restrict__ topk_out,
+                                const uint32_t* __restrict__ g_cand) {
+     const int tid = threadIdx.x;
+@@ -2982,7 +3075,14 @@
+     const uint32_t rem0      = g_meta[1];
+     const uint32_t out_base  = g_meta[2];
+     const uint32_t n_cand    = g_meta[3];
+-    if (rem0 == 0 || n_cand == 0 || (int)out_base >= topk) return;
++    if constexpr (DET) {
++        if (out_base >= (uint32_t)topk || rem0 != (uint32_t)topk - out_base ||
++            !rem0 || rem0 > n_cand || n_cand > (uint32_t)kv_len - out_base) {
++            if (!tid) __assertfail("DSA bin: out_base + rem0 == topk && 1 <= rem0 && rem0 <= n_cand",
++                                   __FILE__, __LINE__, __func__, sizeof(char));
++            return;
++        }
++    } else if (rem0 == 0 || n_cand == 0 || (int)out_base >= topk) return;
+ 
+     __shared__ uint32_t hist[256];
+     __shared__ uint32_t s_prefix;
+@@ -3027,6 +3127,10 @@
+     }
+ 
+     const uint32_t thresh = s_prefix;
++    if constexpr (DET) {
++        emit_ordered_chunked(scores, kv_len, thresh, s_rem, topk, topk_out);
++        return;
++    }
+     for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
+         uint32_t j = g_cand[i];
+         if (float_to_ordered_u32(__ldg(scores + j)) > thresh) {
+@@ -3067,6 +3171,7 @@
+     }
+ 
+     if (scores_only) return;
++    const bool det = dsa_deterministic();
+     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
+         uint32_t* g_hist = topk_scratch;
+         uint32_t* g_meta = topk_scratch + 2048;
+@@ -3077,10 +3182,15 @@
+         k_dsa_hist11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, g_hist);
+         k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
+         k_dsa_emit11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
+-        k_dsa_finish11<<<1, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand);
++        if (det)
++            k_dsa_finish11<true><<<1, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
++        else
++            k_dsa_finish11<false><<<1, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
+     } else {
+-        k_dsa_radix_topk<<<T, 256, 0, stream>>>(
+-            score_scratch, max_kv, topk_out, pos_start, topk);
++        if (det)
++            k_dsa_radix_topk<true><<<T, 256, 0, stream>>>(score_scratch, max_kv, topk_out, pos_start, topk);
++        else
++            k_dsa_radix_topk<false><<<T, 256, 0, stream>>>(score_scratch, max_kv, topk_out, pos_start, topk);
+     }
+ }
+ 

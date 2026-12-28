@@ -1,0 +1,122 @@
+diff --git a/engine/src/nemochonk/nc_http_server.hpp b/engine/src/nemochonk/nc_http_server.hpp
+--- a/engine/src/nemochonk/nc_http_server.hpp
++++ b/engine/src/nemochonk/nc_http_server.hpp
+@@ -67,4 +67,16 @@
+ namespace http_detail {
+ 
++// gen_cnt includes the token about to be forwarded. All accepted drafts
++// are already in KV; only the final (bonus or correction) ID is replaceable.
++inline int high_max_drafts(int gen_cnt, int max_tokens, bool in_think,
++                           int answer_n, int answer_limit) {
++    const int until_close = max_tokens - answer_limit - 1 - gen_cnt;
++    // A natural close can occur inside any batch. Reserve the bonus even
++    // then. After the deadline at most one draft may open another span.
++    return std::min({nc_serve_max_drafts(gen_cnt, max_tokens),
++                     nc_serve_max_drafts(answer_n, answer_limit),
++                     std::max(in_think ? 0 : 1, until_close)});
++}
++
+ // Minimal RFC 8259 JSON value for OpenAI chat/completions requests
+ struct JVal {
+@@ -910,6 +922,9 @@
+         const auto* cap = jreq.get("final_answer_tokens");
+         const int answer_limit = cap ? cap->as_int(-1) : 0;
+-        if (!cap || answer_limit < 1 || answer_limit > max_tokens - 2 ||
+-            pl.mtp_loaded || opts.lookup_min_match || reasoning_effort != "high") {
++        const auto* total = jreq.get("max_completion_tokens");
++        if (!total) total = jreq.get("max_tokens");
++        if (!cap || cap->as_num() != answer_limit || answer_limit < 1 || answer_limit > max_tokens - 2 ||
++            (total && (total->as_num() <= 0 || total->as_num() != total->as_int())) ||
++            opts.lookup_min_match || reasoning_effort != "high") {
+             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid High benchmark settings\"}}", cors_hdrs);
+             nc_close_sock(cli);
+@@ -1037,4 +1052,8 @@
+         int reasoning_n = 0, answer_n = 0;
+         bool forced_think_end = false;
++        const auto* trace_flag = jreq.get("lab_trace");
++        const bool trace = trace_flag && trace_flag->as_bool();
++        std::vector<int> trace_ids, trace_steps;
++        bool decode_failed = false;
+         const char* finish_reason = "length";
+         bool hit_stop_seq = false;
+@@ -1145,4 +1164,5 @@
+             }
+             ++gen_cnt;
++            if (trace) trace_ids.push_back(tid);
+             if (tid == TekkenTokenizer::ID_THINK) {
+                 if (!utf8_pending.empty()) {
+@@ -1205,17 +1225,26 @@
+             if (in_think && gen_cnt >= max_tokens - answer_limit - 1 && next_id != TekkenTokenizer::ID_THINK_END) {
+                 next_id = TekkenTokenizer::ID_THINK_END;
+-                utf8_pending.clear();
++                if (!utf8_pending.empty()) utf8_pending = "\xEF\xBF\xBD";
+                 forced_think_end = true;
+             }
+             if (!consume_token(next_id)) break;
+             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
++                const int max_drafts = http_detail::high_max_drafts(
++                    gen_cnt, max_tokens, in_think, answer_n, answer_limit);
++                const auto before = eng.stats().mtp_drafted;
+                 std::vector<int> step_toks;
+                 const bool step_ok = temp <= 0.0f
+-                    ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
++                    ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err, max_drafts)
+                     : eng.step_mtp_sample(next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
+-                                          step_toks, err);
+-                if (!step_ok) {
++                                          step_toks, err, max_drafts);
++                if (!step_ok || step_toks.empty() || step_toks.size() > (size_t)max_drafts + 1) {
++                    if (step_ok) err = "invalid High verify result length";
+                     std::fprintf(stderr, "[nc-http] MTP step error: %s\n", err.c_str());
++                    decode_failed = true;
+                     break;
+                 }
++                if (trace) {
++                    trace_steps.insert(trace_steps.end(), {gen_cnt, max_drafts,
++                        (int)(eng.stats().mtp_drafted - before), (int)step_toks.size() - 1});
++                }
+                 bool keep_going = true;
+@@ -1228,8 +1257,16 @@
+                 if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                     std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
++                    decode_failed = true;
+                     break;
+                 }
+             }
+         }
++        if (decode_failed) {
++            eng.reset_state();
++            if (!stream) send_json_response(cli, 500, "Internal Server Error",
++                "{\"error\":{\"message\":\"High decode failed\"}}", cors_hdrs);
++            nc_close_sock(cli);
++            continue;
++        }
+         if (client_alive && !hit_stop_seq) {
+             if (!utf8_pending.empty()) {
+@@ -1251,4 +1288,7 @@
+         auto t_tg1 = std::chrono::steady_clock::now();
+-        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
++        const int end_pos = eng.cur_pos();
++        // EOS or a stop sequence may terminate the stream inside a verified batch.
++        if (end_pos > (int)prompt_ids.size() + gen_cnt) eng.reset_state();
++        else if (gen_cnt > 0 && end_pos >= 16) eng.save_prefix_checkpoint();
+         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
+         const int pp_total_n = (int)prompt_ids.size();
+@@ -1280,5 +1320,17 @@
+              << ",\"predicted_per_second\":" << tg_tps
+              << ",\"vram_hit_pct\":" << hit_pct
++             << ",\"mtp_steps\":" << st.mtp_steps
++             << ",\"mtp_drafted\":" << st.mtp_drafted
++             << ",\"mtp_accepted\":" << st.mtp_accepted
+              << ",\"mtp_accept_pct\":" << mtp_pct << "}";
++        if (trace) {
++            tail << ",\"lab_trace\":{\"end_pos\":" << end_pos << ",\"ids\":[";
++            for (size_t i = 0; i < trace_ids.size(); ++i)
++                tail << (i ? "," : "") << trace_ids[i];
++            tail << "],\"steps\":[";
++            for (size_t i = 0; i < trace_steps.size(); ++i)
++                tail << (i ? "," : "") << trace_steps[i];
++            tail << "]}";
++        }
+ 
+         if (stream) {
